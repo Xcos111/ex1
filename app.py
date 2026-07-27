@@ -2,11 +2,14 @@ import streamlit as st
 import os
 import pandas as pd
 import base64
+from html import escape
 from database import get_db, init_db, import_data
+from security import hash_password, is_hashed, verify_password
 
 BASE = os.path.dirname(__file__)
 DB_PATH = os.path.join(BASE, 'velosipeddrive.db')
 
+DELETABLE_TABLES = {'products', 'orders'}
 ROLES = {'admin': 'Администратор', 'manager': 'Менеджер', 'client': 'Авторизированный клиент', 'guest': 'Гость'}
 SORT_LABELS = {'price': 'Цена', 'name': 'Название', 'stock': 'Остаток', 'discount': 'Скидка'}
 
@@ -54,7 +57,13 @@ def _nav(page):
     st.rerun()
 
 
+def _esc(value):
+    return escape(str(value)) if value is not None else ''
+
+
 def _del(table, id):
+    if table not in DELETABLE_TABLES:
+        raise ValueError(f'Unknown table: {table}')
     conn = get_db()
     conn.execute(f'DELETE FROM {table} WHERE id=?', (id,))
     conn.commit()
@@ -72,12 +81,18 @@ def login_screen():
         pwd = st.text_input('Пароль', type='password')
         if st.button('Войти'):
             conn = get_db()
-            result = conn.execute('SELECT * FROM users WHERE login=? AND password=?', (login, pwd)).fetchone()
-            conn.close()
-            if result:
-                st.session_state.user = dict(result)
+            result = conn.execute('SELECT * FROM users WHERE login=?', (login,)).fetchone()
+            if result and verify_password(pwd, result['password']):
+                if not is_hashed(result['password']):
+                    conn.execute('UPDATE users SET password=? WHERE id=?', (hash_password(pwd), result['id']))
+                    conn.commit()
+                user = dict(result)
+                user.pop('password', None)
+                conn.close()
+                st.session_state.user = user
                 st.rerun()
             else:
+                conn.close()
                 st.error('Неверный логин или пароль')
 
     with t2:
@@ -136,13 +151,13 @@ def show_products(search=False, sort=False, filt=False, edit=False):
 
         # Фото
         with c1:
-            img_path = os.path.join(BASE, str(r['photo'])) if r['photo'] else os.path.join(BASE, 'picture.png')
+            img_path = os.path.join(BASE, os.path.basename(str(r['photo']))) if r['photo'] else os.path.join(BASE, 'picture.png')
             st.image(img_path, use_container_width=True)
 
         # Информация
         with c2:
             desc = str(r['description'])[:150] + '...' if r['description'] and len(str(r['description'])) > 150 else r['description']
-            st.markdown(f"<b style='color:#4B0082'>{r['name']}</b><br><b>Артикул:</b> {r['article']}<br><b>Поставщик:</b> {r['supplier']}<br><b>Производитель:</b> {r['manufacturer']}<br><b>Категория:</b> {r['category']}<br><b>Описание:</b> {desc}<br><b>Склад:</b> {r['stock']} {r['unit']}", unsafe_allow_html=True)
+            st.markdown(f"<b style='color:#4B0082'>{_esc(r['name'])}</b><br><b>Артикул:</b> {_esc(r['article'])}<br><b>Поставщик:</b> {_esc(r['supplier'])}<br><b>Производитель:</b> {_esc(r['manufacturer'])}<br><b>Категория:</b> {_esc(r['category'])}<br><b>Описание:</b> {_esc(desc)}<br><b>Склад:</b> {_esc(r['stock'])} {_esc(r['unit'])}", unsafe_allow_html=True)
 
         # Цена
         with c3:
@@ -229,9 +244,9 @@ def show_orders(edit=False):
         c1, c2 = st.columns([3, 1])
         with c1:
             addr = r['pa'] or r['pickup_point_id']
-            st.markdown(f"<b style='color:#4B0082'>Заказ №{r['order_number']}</b><br><b>Артикулы:</b> {r['order_articles']}<br><b>Дата:</b> {r['order_date']}<br><b>Доставка:</b> {r['delivery_date']}<br><b>Пункт:</b> {addr}<br><b>Клиент:</b> {r['client_name']}<br><b>Код:</b> {r['pickup_code']}", unsafe_allow_html=True)
+            st.markdown(f"<b style='color:#4B0082'>Заказ №{_esc(r['order_number'])}</b><br><b>Артикулы:</b> {_esc(r['order_articles'])}<br><b>Дата:</b> {_esc(r['order_date'])}<br><b>Доставка:</b> {_esc(r['delivery_date'])}<br><b>Пункт:</b> {_esc(addr)}<br><b>Клиент:</b> {_esc(r['client_name'])}<br><b>Код:</b> {_esc(r['pickup_code'])}", unsafe_allow_html=True)
         with c2:
-            st.markdown(f"<div style='text-align:center;padding:15px'><span style='background:{status_color};color:#fff;padding:5px 15px;border-radius:8px;font-weight:bold'>{r['status']}</span></div>", unsafe_allow_html=True)
+            st.markdown(f"<div style='text-align:center;padding:15px'><span style='background:{status_color};color:#fff;padding:5px 15px;border-radius:8px;font-weight:bold'>{_esc(r['status'])}</span></div>", unsafe_allow_html=True)
 
         st.markdown('</div>', unsafe_allow_html=True)
 
@@ -301,7 +316,7 @@ def main():
 
     # Sidebar
     with st.sidebar:
-        st.markdown(f"<div style='padding:10px;color:#FFF'><b>{user['full_name']}</b><br><i>Роль: {ROLES.get(role, role)}</i></div>", unsafe_allow_html=True)
+        st.markdown(f"<div style='padding:10px;color:#FFF'><b>{_esc(user['full_name'])}</b><br><i>Роль: {_esc(ROLES.get(role, role))}</i></div>", unsafe_allow_html=True)
         st.markdown('---')
 
         if st.button('Товары', key='np', use_container_width=True):
