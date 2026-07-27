@@ -1,11 +1,15 @@
 import streamlit as st
+import logging
 import os
 import pandas as pd
 import base64
-from database import get_db, init_db, import_data
+from database import DatabaseError, DataImportError, db, init_db, import_data
 
 BASE = os.path.dirname(__file__)
 DB_PATH = os.path.join(BASE, 'velosipeddrive.db')
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 ROLES = {'admin': 'Администратор', 'manager': 'Менеджер', 'client': 'Авторизированный клиент', 'guest': 'Гость'}
 SORT_LABELS = {'price': 'Цена', 'name': 'Название', 'stock': 'Остаток', 'discount': 'Скидка'}
@@ -14,9 +18,24 @@ st.set_page_config(page_title='ВелосипедДрайв', layout='wide')
 
 # Инициализация БД
 if not os.path.exists(DB_PATH):
-    conn = init_db()
-    import_data(conn)
-    conn.close()
+    try:
+        init_db()
+        skipped_rows = import_data()
+    except (DatabaseError, DataImportError, OSError) as exc:
+        logger.exception('Инициализация базы данных не удалась')
+        # Незавершённая БД не должна остаться на диске: иначе при следующем
+        # запуске приложение решит, что инициализация уже прошла успешно.
+        try:
+            os.remove(DB_PATH)
+        except OSError:
+            logger.exception('Не удалось удалить незавершённый файл БД %s', DB_PATH)
+        st.error(f'Не удалось инициализировать базу данных: {exc}')
+        st.stop()
+    if skipped_rows:
+        st.warning(f'При импорте пропущено строк: {len(skipped_rows)}')
+        with st.expander('Подробности импорта'):
+            for line in skipped_rows:
+                st.text(line)
 
 st.markdown("""<style>
 * { font-family: Arial, sans-serif !important; }
@@ -38,10 +57,15 @@ if 'page' not in st.session_state:
 
 
 def _b64(path):
-    if os.path.exists(path):
+    if not os.path.exists(path):
+        logger.warning('Файл не найден: %s', path)
+        return ''
+    try:
         with open(path, 'rb') as f:
             return base64.b64encode(f.read()).decode()
-    return ''
+    except OSError:
+        logger.exception('Не удалось прочитать файл %s', path)
+        return ''
 
 
 def _header():
@@ -55,10 +79,15 @@ def _nav(page):
 
 
 def _del(table, id):
-    conn = get_db()
-    conn.execute(f'DELETE FROM {table} WHERE id=?', (id,))
-    conn.commit()
-    conn.close()
+    try:
+        with db(commit=True) as conn:
+            cur = conn.execute(f'DELETE FROM {table} WHERE id=?', (id,))
+            if cur.rowcount == 0:
+                st.warning('Запись не найдена: возможно, она уже удалена')
+                return
+    except DatabaseError as exc:
+        st.error(f'Не удалось удалить запись: {exc}')
+        return
     st.rerun()
 
 
@@ -71,9 +100,12 @@ def login_screen():
         login = st.text_input('Логин (email)')
         pwd = st.text_input('Пароль', type='password')
         if st.button('Войти'):
-            conn = get_db()
-            result = conn.execute('SELECT * FROM users WHERE login=? AND password=?', (login, pwd)).fetchone()
-            conn.close()
+            try:
+                with db() as conn:
+                    result = conn.execute('SELECT * FROM users WHERE login=? AND password=?', (login, pwd)).fetchone()
+            except DatabaseError as exc:
+                st.error(f'Ошибка обращения к базе данных: {exc}')
+                return
             if result:
                 st.session_state.user = dict(result)
                 st.rerun()
@@ -88,9 +120,12 @@ def login_screen():
 
 
 def show_products(search=False, sort=False, filt=False, edit=False):
-    conn = get_db()
-    df = pd.read_sql_query('SELECT * FROM products', conn)
-    conn.close()
+    try:
+        with db() as conn:
+            df = pd.read_sql_query('SELECT * FROM products', conn)
+    except DatabaseError as exc:
+        st.error(f'Не удалось загрузить товары: {exc}')
+        return
 
     if df.empty:
         st.warning('Нет товаров')
@@ -137,7 +172,11 @@ def show_products(search=False, sort=False, filt=False, edit=False):
         # Фото
         with c1:
             img_path = os.path.join(BASE, str(r['photo'])) if r['photo'] else os.path.join(BASE, 'picture.png')
-            st.image(img_path, use_container_width=True)
+            if os.path.exists(img_path):
+                st.image(img_path, use_container_width=True)
+            else:
+                logger.warning('Изображение не найдено: %s', img_path)
+                st.caption('Нет фото')
 
         # Информация
         with c2:
@@ -179,9 +218,12 @@ def product_form(prod=None):
     supplier = st.text_input('Поставщик', value=val('supplier'))
     manufacturer = st.text_input('Производитель', value=val('manufacturer'))
 
-    conn = get_db()
-    cats = [r[0] for r in conn.execute('SELECT DISTINCT category FROM products WHERE category!=""').fetchall()]
-    conn.close()
+    try:
+        with db() as conn:
+            cats = [r[0] for r in conn.execute('SELECT DISTINCT category FROM products WHERE category!=""').fetchall()]
+    except DatabaseError as exc:
+        st.error(f'Не удалось загрузить категории: {exc}')
+        return
 
     cat_opts = cats + ['Другая...']
     cat_idx = cats.index(prod['category']) if prod and prod['category'] in cats else 0
@@ -197,14 +239,19 @@ def product_form(prod=None):
     b1, b2 = st.columns(2)
     with b1:
         if st.button('Сохранить', key='sp'):
-            conn = get_db()
+            if not article.strip() or not name.strip():
+                st.error('Артикул и наименование обязательны')
+                return
             vals = (article, name, unit, price, supplier, manufacturer, category, discount, stock, description, photo)
-            if prod:
-                conn.execute("UPDATE products SET article=?,name=?,unit=?,price=?,supplier=?,manufacturer=?,category=?,discount=?,stock=?,description=?,photo=? WHERE id=?", vals + (prod['id'],))
-            else:
-                conn.execute("INSERT INTO products(article,name,unit,price,supplier,manufacturer,category,discount,stock,description,photo) VALUES(?,?,?,?,?,?,?,?,?,?,?)", vals)
-            conn.commit()
-            conn.close()
+            try:
+                with db(commit=True) as conn:
+                    if prod:
+                        conn.execute("UPDATE products SET article=?,name=?,unit=?,price=?,supplier=?,manufacturer=?,category=?,discount=?,stock=?,description=?,photo=? WHERE id=?", vals + (prod['id'],))
+                    else:
+                        conn.execute("INSERT INTO products(article,name,unit,price,supplier,manufacturer,category,discount,stock,description,photo) VALUES(?,?,?,?,?,?,?,?,?,?,?)", vals)
+            except DatabaseError as exc:
+                st.error(f'Не удалось сохранить товар (возможно, артикул уже существует): {exc}')
+                return
             _nav('products')
     with b2:
         if st.button('Отмена', key='cp'):
@@ -212,9 +259,12 @@ def product_form(prod=None):
 
 
 def show_orders(edit=False):
-    conn = get_db()
-    df = pd.read_sql_query("SELECT o.*, p.address as pa FROM orders o LEFT JOIN pickup_points p ON o.pickup_point_id=p.id", conn)
-    conn.close()
+    try:
+        with db() as conn:
+            df = pd.read_sql_query("SELECT o.*, p.address as pa FROM orders o LEFT JOIN pickup_points p ON o.pickup_point_id=p.id", conn)
+    except DatabaseError as exc:
+        st.error(f'Не удалось загрузить заказы: {exc}')
+        return
 
     if df.empty:
         st.warning('Нет заказов')
@@ -250,10 +300,20 @@ def order_form(ord=None):
     title = "Редактирование" if ord else "Добавление"
     st.markdown(f'<h3 style="color:#4B0082">{title} заказа</h3>', unsafe_allow_html=True)
 
-    conn = get_db()
-    pps = conn.execute('SELECT id, address FROM pickup_points').fetchall()
-    clients = conn.execute("SELECT DISTINCT full_name FROM users WHERE role='client'").fetchall()
-    conn.close()
+    try:
+        with db() as conn:
+            pps = conn.execute('SELECT id, address FROM pickup_points').fetchall()
+            clients = conn.execute("SELECT DISTINCT full_name FROM users WHERE role='client'").fetchall()
+    except DatabaseError as exc:
+        st.error(f'Не удалось загрузить справочники: {exc}')
+        return
+
+    if not pps:
+        st.error('Нет пунктов выдачи — заказ создать нельзя')
+        return
+    if not clients:
+        st.error('Нет клиентов — заказ создать нельзя')
+        return
 
     order_num = st.number_input('Номер', value=int(ord['order_number']) if ord else 1, min_value=1, step=1)
     articles = st.text_input('Артикулы', value=ord['order_articles'] if ord else '')
@@ -276,14 +336,16 @@ def order_form(ord=None):
     b1, b2 = st.columns(2)
     with b1:
         if st.button('Сохранить', key='so'):
-            conn = get_db()
             vals = (order_num, articles, str(order_date), str(delivery_date), pp_id, client, code, status)
-            if ord:
-                conn.execute("UPDATE orders SET order_number=?,order_articles=?,order_date=?,delivery_date=?,pickup_point_id=?,client_name=?,pickup_code=?,status=? WHERE id=?", vals + (ord['id'],))
-            else:
-                conn.execute("INSERT INTO orders(order_number,order_articles,order_date,delivery_date,pickup_point_id,client_name,pickup_code,status) VALUES(?,?,?,?,?,?,?,?)", vals)
-            conn.commit()
-            conn.close()
+            try:
+                with db(commit=True) as conn:
+                    if ord:
+                        conn.execute("UPDATE orders SET order_number=?,order_articles=?,order_date=?,delivery_date=?,pickup_point_id=?,client_name=?,pickup_code=?,status=? WHERE id=?", vals + (ord['id'],))
+                    else:
+                        conn.execute("INSERT INTO orders(order_number,order_articles,order_date,delivery_date,pickup_point_id,client_name,pickup_code,status) VALUES(?,?,?,?,?,?,?,?)", vals)
+            except DatabaseError as exc:
+                st.error(f'Не удалось сохранить заказ: {exc}')
+                return
             _nav('orders')
     with b2:
         if st.button('Отмена', key='co'):
@@ -340,24 +402,38 @@ def main():
 
     elif page == 'edit_product' and role == 'admin':
         pid = st.session_state.get('edit_product_id')
-        if pid:
-            conn = get_db()
-            prod = conn.execute('SELECT * FROM products WHERE id=?', (pid,)).fetchone()
-            conn.close()
-            if prod:
-                product_form(dict(prod))
+        if not pid:
+            st.error('Товар для редактирования не выбран')
+            return
+        try:
+            with db() as conn:
+                prod = conn.execute('SELECT * FROM products WHERE id=?', (pid,)).fetchone()
+        except DatabaseError as exc:
+            st.error(f'Не удалось загрузить товар: {exc}')
+            return
+        if not prod:
+            st.error(f'Товар #{pid} не найден')
+            return
+        product_form(dict(prod))
 
     elif page == 'add_order' and role == 'admin':
         order_form()
 
     elif page == 'edit_order' and role == 'admin':
         oid = st.session_state.get('edit_order_id')
-        if oid:
-            conn = get_db()
-            ord = conn.execute('SELECT * FROM orders WHERE id=?', (oid,)).fetchone()
-            conn.close()
-            if ord:
-                order_form(dict(ord))
+        if not oid:
+            st.error('Заказ для редактирования не выбран')
+            return
+        try:
+            with db() as conn:
+                ord = conn.execute('SELECT * FROM orders WHERE id=?', (oid,)).fetchone()
+        except DatabaseError as exc:
+            st.error(f'Не удалось загрузить заказ: {exc}')
+            return
+        if not ord:
+            st.error(f'Заказ #{oid} не найден')
+            return
+        order_form(dict(ord))
 
     else:
         _nav('products')
