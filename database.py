@@ -1,7 +1,11 @@
 import sqlite3, os
+from contextlib import closing
+
 import pandas as pd
 
 DB = os.path.join(os.path.dirname(__file__), 'velosipeddrive.db')
+
+TABLES = ('users', 'pickup_points', 'products', 'orders')
 
 
 def get_db():
@@ -9,6 +13,53 @@ def get_db():
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
+
+
+def _check_table(table):
+    if table not in TABLES:
+        raise ValueError(f'Unknown table: {table}')
+    return table
+
+
+def query_all(sql, params=()):
+    with closing(get_db()) as conn:
+        return conn.execute(sql, params).fetchall()
+
+
+def query_one(sql, params=()):
+    with closing(get_db()) as conn:
+        return conn.execute(sql, params).fetchone()
+
+
+def query_df(sql, params=None):
+    with closing(get_db()) as conn:
+        return pd.read_sql_query(sql, conn, params=params)
+
+
+def execute(sql, params=()):
+    with closing(get_db()) as conn:
+        cur = conn.execute(sql, params)
+        conn.commit()
+        return cur.lastrowid
+
+
+def get_row(table, row_id):
+    return query_one(f'SELECT * FROM {_check_table(table)} WHERE id=?', (row_id,))
+
+
+def delete_row(table, row_id):
+    execute(f'DELETE FROM {_check_table(table)} WHERE id=?', (row_id,))
+
+
+def save_row(table, columns, values, row_id=None):
+    """INSERT новой записи или UPDATE существующей по row_id."""
+    _check_table(table)
+    if row_id:
+        assignments = ','.join(f'{c}=?' for c in columns)
+        execute(f'UPDATE {table} SET {assignments} WHERE id=?', tuple(values) + (row_id,))
+    else:
+        placeholders = ','.join('?' * len(columns))
+        execute(f'INSERT INTO {table}({",".join(columns)}) VALUES({placeholders})', tuple(values))
 
 
 def init_db():
@@ -55,6 +106,18 @@ def init_db():
     return conn
 
 
+def _text(row, i, default=''):
+    return str(row.iloc[i]).strip() if pd.notna(row.iloc[i]) else default
+
+
+def _float(row, i, default=0.0):
+    return float(row.iloc[i]) if pd.notna(row.iloc[i]) else default
+
+
+def _int(row, i, default=0):
+    return int(row.iloc[i]) if pd.notna(row.iloc[i]) else default
+
+
 def import_data(conn):
     base = os.path.dirname(__file__)
     c = conn.cursor()
@@ -67,18 +130,14 @@ def import_data(conn):
         'Авторизированный клиент': 'client'
     }
     for _, row in df_u.iterrows():
-        role_ru = str(row.iloc[0]).strip()
-        role = role_map.get(role_ru, 'client')
-        full_name = str(row.iloc[1]).strip()
-        login = str(row.iloc[2]).strip()
-        password = str(row.iloc[3]).strip()
+        role = role_map.get(_text(row, 0), 'client')
         c.execute("INSERT OR IGNORE INTO users (full_name, login, password, role) VALUES (?,?,?,?)",
-                  (full_name, login, password, role))
+                  (_text(row, 1), _text(row, 2), _text(row, 3), role))
 
     # --- Пункты выдачи ---
     df_p = pd.read_excel(os.path.join(base, 'Пункты выдачи_import.xlsx'), header=None)
     for _, row in df_p.iterrows():
-        addr = str(row.iloc[0]).strip()
+        addr = _text(row, 0)
         if addr and addr != 'nan':
             c.execute("INSERT INTO pickup_points (address) VALUES (?)", (addr,))
 
@@ -92,16 +151,16 @@ def import_data(conn):
                      (article, name, unit, price, supplier, manufacturer, category, discount, stock, description, photo)
                      VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
                   (str(article).strip(),
-                   str(row.iloc[1]).strip() if pd.notna(row.iloc[1]) else '',
-                   str(row.iloc[2]).strip() if pd.notna(row.iloc[2]) else 'шт.',
-                   float(row.iloc[3]) if pd.notna(row.iloc[3]) else 0,
-                   str(row.iloc[4]).strip() if pd.notna(row.iloc[4]) else '',
-                   str(row.iloc[5]).strip() if pd.notna(row.iloc[5]) else '',
-                   str(row.iloc[6]).strip() if pd.notna(row.iloc[6]) else '',
-                   float(row.iloc[7]) if pd.notna(row.iloc[7]) else 0,
-                   int(row.iloc[8]) if pd.notna(row.iloc[8]) else 0,
-                   str(row.iloc[9]).strip() if pd.notna(row.iloc[9]) else '',
-                   str(row.iloc[10]).strip() if pd.notna(row.iloc[10]) else ''))
+                   _text(row, 1),
+                   _text(row, 2, 'шт.'),
+                   _float(row, 3),
+                   _text(row, 4),
+                   _text(row, 5),
+                   _text(row, 6),
+                   _float(row, 7),
+                   _int(row, 8),
+                   _text(row, 9),
+                   _text(row, 10)))
 
     # --- Заказы ---
     df_o = pd.read_excel(os.path.join(base, 'Заказ_import.xlsx'))
@@ -109,19 +168,17 @@ def import_data(conn):
         order_num = row.iloc[0]
         if pd.isna(order_num):
             continue
-        order_date = str(row.iloc[2])[:10] if pd.notna(row.iloc[2]) else ''
-        delivery_date = str(row.iloc[3])[:10] if pd.notna(row.iloc[3]) else ''
         c.execute("""INSERT INTO orders
                      (order_number, order_articles, order_date, delivery_date, pickup_point_id, client_name, pickup_code, status)
                      VALUES (?,?,?,?,?,?,?,?)""",
                   (int(order_num),
-                   str(row.iloc[1]).strip() if pd.notna(row.iloc[1]) else '',
-                   order_date,
-                   delivery_date,
-                   int(row.iloc[4]) if pd.notna(row.iloc[4]) else None,
-                   str(row.iloc[5]).strip() if pd.notna(row.iloc[5]) else '',
-                   int(row.iloc[6]) if pd.notna(row.iloc[6]) else None,
-                   str(row.iloc[7]).strip() if pd.notna(row.iloc[7]) else 'Новый'))
+                   _text(row, 1),
+                   _text(row, 2)[:10],
+                   _text(row, 3)[:10],
+                   _int(row, 4, None),
+                   _text(row, 5),
+                   _int(row, 6, None),
+                   _text(row, 7, 'Новый')))
 
     conn.commit()
 
