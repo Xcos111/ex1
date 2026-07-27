@@ -1,6 +1,8 @@
 import sqlite3, os
 import pandas as pd
 
+from security import hash_password
+
 DB = os.path.join(os.path.dirname(__file__), 'velosipeddrive.db')
 
 
@@ -73,7 +75,7 @@ def import_data(conn):
         login = str(row.iloc[2]).strip()
         password = str(row.iloc[3]).strip()
         c.execute("INSERT OR IGNORE INTO users (full_name, login, password, role) VALUES (?,?,?,?)",
-                  (full_name, login, password, role))
+                  (full_name, login, hash_password(password), role))
 
     # --- Пункты выдачи ---
     df_p = pd.read_excel(os.path.join(base, 'Пункты выдачи_import.xlsx'), header=None)
